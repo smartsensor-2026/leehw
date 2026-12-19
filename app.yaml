@@ -1,0 +1,20 @@
+name: rhythm-game_advanced
+description: ""
+ports:
+- 50000
+- 50001
+- 50002
+- 50003
+- 50004
+- 50005
+- 50006
+- 50007
+- 50008
+- 50009
+bricks:
+- webrtc:
+    variables:
+      AUTO_RECONNECT: "true"
+      DEVICE_ROLE: P1
+      SIGNALING_URL: https://rhythm-game-client.vercel.app/api/signal
+icon: 😀
