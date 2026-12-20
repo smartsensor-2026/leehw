@@ -121,6 +121,9 @@ class PeerHub:
     def handle_local_fire(self):
         self._apply_sensor_action(self.session.host_id, "fire")
 
+    def handle_local_item(self):
+        self._apply_sensor_action(self.session.host_id, "item")
+
     def _handle_lobby_join(self, peer_id, message):
         kind = message.get("kind", "browser")
         preferred_role = message.get("preferred_role")
@@ -180,7 +183,7 @@ class PeerHub:
         if event == "power":
             self._apply_sensor_power(peer_id, message.get("direction"))
             return
-        if event in ("jump", "fire"):
+        if event in ("jump", "fire", "item"):
             self._apply_sensor_action(peer_id, event)
             return
         self.send_to(peer_id, self._error_packet(ValueError("Unknown sensor event.")))
@@ -266,6 +269,11 @@ class PeerHub:
         try:
             if action == "jump":
                 packet = controller.jump(
+                    self.session.game,
+                    bound_player=bound_player,
+                )
+            elif action == "item":
+                packet = controller.use_item(
                     self.session.game,
                     bound_player=bound_player,
                 )

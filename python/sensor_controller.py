@@ -121,6 +121,15 @@ class GameSensorController:
             "action": "fire",
         })
 
+    def use_item(self, game, bound_player=None):
+        state = game.state
+        if not self._can_control_turn(state, bound_player):
+            return None
+        return game.apply_command({
+            "type": "game_command",
+            "action": "item",
+        })
+
     def _can_control_turn(self, state, bound_player=None):
         if state["status"] != "player_turn" or state["active_player"] is None:
             return False

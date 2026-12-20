@@ -8,6 +8,7 @@ const int FIRE_PIN = 2;  // 엔코더 SW (누르면 LOW)
 const int ENCODER_CLK_PIN = 4;
 const int ENCODER_DT_PIN = 5;
 const int JUMP_PIN = 3;
+const int ITEM_PIN = 6;   // 조이스틱 누르기(SW) → 아이템 사용 (누르면 LOW)
 const int JOYSTICK_X_PIN = A0;
 const int JOYSTICK_Y_PIN = A1;
 // 버튼을 한 번 누를 때 접점이 여러 번 튀는 것(채터링)을 무시하는 시간
@@ -19,7 +20,8 @@ const unsigned long SENSOR_SAMPLE_INTERVAL_MS = 50;
 // X/Y가 바뀌어 있으면(좌우로 밀었는데 조준이 바뀌면) SWAP_XY = true
 const bool SWAP_XY = false;
 const bool INVERT_X = false;
-const bool INVERT_Y = false;
+// 조이스틱을 위로 밀면 포신이 내려가서 기본값을 true로 바꿈 (반대로 되면 false)
+const bool INVERT_Y = true;
 // 시작할 때 손을 뗀 상태의 값을 중앙으로 삼는다 (켜는 동안 조이스틱을 만지지 말 것)
 int joyCenterX = 512;
 int joyCenterY = 512;
@@ -27,9 +29,11 @@ int joyCenterY = 512;
 // 인터럽트와 타이머는 표시만 하고, 처리는 loop()에서 한다
 volatile bool firePending = false;
 volatile bool jumpPending = false;
+volatile bool itemPending = false;
 volatile bool samplePending = false;
 volatile unsigned long lastFireEdge = 0;
 volatile unsigned long lastJumpEdge = 0;
+volatile unsigned long lastItemEdge = 0;
 struct k_timer sampleTimer;
 
 // 누른 순간(FALLING) 바로 기록한다.
@@ -48,6 +52,29 @@ void onJumpInterrupt() {
   if (now - lastJumpEdge >= BUTTON_DEBOUNCE_MS) {
     lastJumpEdge = now;
     jumpPending = true;
+  }
+}
+// 조이스틱 버튼은 인터럽트 대신 loop()에서 직접 읽는다.
+// STM32는 같은 번호의 핀끼리 인터럽트 선을 같이 써서, D6에 인터럽트를 걸면
+// 다른 핀(발사·점프·엔코더)과 겹쳐 아예 동작하지 않을 수 있다.
+// 버튼은 보통 0.1초 넘게 누르고 있으므로 loop()에서 읽어도 놓치지 않는다.
+bool itemWasPressed = false;
+unsigned long itemChangedAt = 0;
+const unsigned long ITEM_STABLE_MS = 30;   // 이 시간 이상 같은 상태여야 인정 (채터링 방지)
+
+void pollItemButton() {
+  bool pressed = digitalRead(ITEM_PIN) == LOW;
+  unsigned long now = millis();
+  if (pressed == itemWasPressed) {
+    itemChangedAt = now;
+    return;
+  }
+  if (now - itemChangedAt < ITEM_STABLE_MS) return;
+  itemWasPressed = pressed;
+  itemChangedAt = now;
+  if (pressed && now - lastItemEdge >= BUTTON_DEBOUNCE_MS) {
+    lastItemEdge = now;
+    itemPending = true;
   }
 }
 void onSampleTimer(struct k_timer *timer) { samplePending = true; }
@@ -187,6 +214,7 @@ void on_web_cmd(String cmd) {
 void setup() {
   pinMode(FIRE_PIN, INPUT_PULLUP);
   pinMode(JUMP_PIN, INPUT_PULLUP);
+  pinMode(ITEM_PIN, INPUT_PULLUP);   // 조이스틱 SW에는 풀업 저항이 없어서 내부 풀업 사용
   pinMode(ENCODER_CLK_PIN, INPUT_PULLUP);
   pinMode(ENCODER_DT_PIN, INPUT_PULLUP);
   matrix.begin();
@@ -218,6 +246,12 @@ void loop() {
   if (jumpPending) {
     jumpPending = false;
     Bridge.call("on_jump");
+  }
+
+  pollItemButton();
+  if (itemPending) {
+    itemPending = false;
+    Bridge.call("on_item");
   }
 
   if (encoderSteps != 0) {

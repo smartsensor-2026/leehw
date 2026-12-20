@@ -28,6 +28,17 @@ class GameEngine:
     PLAYER_IDS = ("P1", "P2")
     unlimited_jump = False  # 테스트용
 
+    # ===== 보급 아이템 =====
+    ITEM_TYPES = ("shield", "heal", "boost")
+    MAX_ITEMS = 2               # 들고 있을 수 있는 아이템 수 (먼저 먹은 것부터 사용)
+    HEAL_AMOUNT = 40
+    BOOST_MULTIPLIER = 1.5      # 미사일 증강: 다음 발사 1회 데미지 +50%
+    SUPPLY_INTERVAL_TURNS = 2   # 2턴마다 보급
+    MAX_CRATES = 2              # 맵에 동시에 있을 수 있는 상자 수
+    PICKUP_RANGE = 14           # 탱크 중심에서 이 거리 안이면 획득
+    SUPPLY_SAFE_DISTANCE = 40   # 탱크 바로 옆에는 떨어뜨리지 않음
+    SUPPLY_MIN_Y = 290          # 공중 섬 위(갈 수 없는 곳)에는 떨어뜨리지 않음
+
     def __init__(self, seed=DEFAULT_SEED, clock=time.monotonic):
         if type(seed) is not int:
             raise ValueError("Map seed must be an integer.")
@@ -44,6 +55,9 @@ class GameEngine:
         self._status = "player_turn"
         self._winner = None
         self._draw = False
+        self._supply_rng = random.Random(seed * 7919 + 17)
+        self._crates = []
+        self._next_crate_id = 1
 
     def _new_player(self, x, facing):
         return {
@@ -57,6 +71,9 @@ class GameEngine:
             "jump_available": True,
             "jump_started_at": None,
             "jump_origin_surface_y": None,
+            "items": [],        # 먼저 먹은 순서대로
+            "shield": False,    # 다음 피격 1회 데미지 0
+            "boost": False,     # 다음 발사 1회 데미지 +50%
         }
 
     # 지형: 가로 한 칸마다 흙 구간 목록 [[위, 아래], ...] (아래는 미포함)
@@ -181,6 +198,8 @@ class GameEngine:
                 if player["foot"] >= self.WATER_Y:
                     player["foot"] = self.HEIGHT
                     player["hp"] = 0
+                else:
+                    self._collect_crates(player)
         self._check_game_over()
 
     def airborne(self):
@@ -211,6 +230,9 @@ class GameEngine:
             "jump_available": player["jump_available"],
             "airborne": airborne,
             "jump_progress": progress,
+            "items": list(player["items"]),
+            "shield": player["shield"],
+            "boost": player["boost"],
         }
 
     @property
@@ -229,6 +251,8 @@ class GameEngine:
             "seed": self.seed,
             "winner": self._winner,
             "draw": self._draw,
+            "crates": [dict(crate) for crate in self._crates],
+            "next_supply_turn": self._next_supply_turn(),
         }
 
     def message(self, event=None):
@@ -257,6 +281,8 @@ class GameEngine:
             event = self.adjust_power(command.get("delta"))
         elif action == "fire":
             event = self.fire()
+        elif action == "item":
+            event = self.use_item()
         else:
             raise ValueError(f"Unknown game action: {action!r}.")
 
@@ -270,6 +296,7 @@ class GameEngine:
         player["facing"] = direction
         distance = min(self.MOVE_STEP, player["move_remaining"])
         start_x = player["x"]
+        picked = []
 
         if player["jump_started_at"] is not None:
             progress = self._jump_progress(player, self._clock())
@@ -283,6 +310,7 @@ class GameEngine:
                 if self._headroom_blocked(next_x, foot_y):
                     break
                 player["x"] = next_x
+                picked += self._collect_crates(player, foot=foot_y)
         else:
             start_foot = player["foot"]
             for _ in range(distance):
@@ -304,6 +332,7 @@ class GameEngine:
                 if foot >= self.WATER_Y:
                     self._settle_tanks()
                     break
+                picked += self._collect_crates(player)
 
         moved = abs(player["x"] - start_x)
         player["move_remaining"] -= moved
@@ -314,6 +343,7 @@ class GameEngine:
             "actor": actor,
             "distance": moved,
             "move_remaining": player["move_remaining"],
+            "picked": picked,
         }
 
     def jump(self, direction):
@@ -413,9 +443,10 @@ class GameEngine:
 
         return None, "out_of_bounds", trace
 
-    def _apply_blast(self, impact, direct_hit):
+    def _apply_blast(self, impact, direct_hit, boosted=False):
         impact_x, impact_y = impact
         damage = {player_id: 0 for player_id in self.PLAYER_IDS}
+        shielded = []
 
         for player_id, player in self._players.items():
             if player_id == direct_hit:
@@ -431,15 +462,20 @@ class GameEngine:
                 )
 
         for player_id, amount in damage.items():
-            self._players[player_id]["hp"] = max(
-                0,
-                self._players[player_id]["hp"] - amount,
-            )
+            player = self._players[player_id]
+            if amount > 0 and boosted:
+                amount = int(round(amount * self.BOOST_MULTIPLIER))
+            if amount > 0 and player["shield"]:
+                player["shield"] = False      # 방패는 한 번 막고 사라짐
+                shielded.append(player_id)
+                amount = 0
+            damage[player_id] = amount
+            player["hp"] = max(0, player["hp"] - amount)
 
         # 폭발 원 안의 흙만 사라지고 나머지는 그 자리에 남는다
         self._carve_ellipse(impact_x, impact_y, self.BLAST_RADIUS, self.BLAST_RADIUS)
 
-        return damage
+        return damage, shielded
 
     def fire(self):
         player = self._require_active_turn()
@@ -448,15 +484,20 @@ class GameEngine:
         actor = self._active_player
         turn = self._turn
         self._status = "projectile"
+        boosted = player["boost"]
+        player["boost"] = False               # 증강은 이번 발사 1회만
         impact, impact_type, trace = self._simulate_projectile(actor)
         damage = {player_id: 0 for player_id in self.PLAYER_IDS}
+        shielded = []
 
         if impact is not None:
             direct_hit = impact_type if impact_type in self.PLAYER_IDS else None
-            damage = self._apply_blast(impact, direct_hit)
+            damage, shielded = self._apply_blast(impact, direct_hit, boosted=boosted)
 
         self._settle_tanks()
+        self._settle_crates()
 
+        supply_drop = None
         if not self._check_game_over():
             self._status = "player_turn"
             self._active_player = "P2" if actor == "P1" else "P1"
@@ -464,6 +505,8 @@ class GameEngine:
             next_player = self._players[self._active_player]
             next_player["move_remaining"] = self.MOVE_BUDGET
             next_player["jump_available"] = True
+            if self._is_supply_turn(self._turn):
+                supply_drop = self._drop_supply()
 
         return {
             "type": "shot_resolved",
@@ -475,4 +518,88 @@ class GameEngine:
             "winner": self._winner,
             "draw": self._draw,
             "trace": trace,
+            "boosted": boosted,
+            "shielded": shielded,
+            "supply_drop": supply_drop,
+        }
+
+    # ===== 보급 · 아이템 =====
+    def _is_supply_turn(self, turn):
+        # 3, 5, 7 ... 턴이 시작될 때 (두 사람이 한 번씩 쏠 때마다) 보급
+        return turn > 1 and (turn - 1) % self.SUPPLY_INTERVAL_TURNS == 0
+
+    def _next_supply_turn(self):
+        if self._status == "game_over":
+            return None
+        turn = self._turn + 1
+        while not self._is_supply_turn(turn):
+            turn += 1
+        return turn
+
+    def _drop_supply(self):
+        """비행기가 랜덤 위치에 상자를 떨어뜨린다. 떨어뜨릴 곳이 없으면 None."""
+        if len(self._crates) >= self.MAX_CRATES:
+            return None
+        rng = self._supply_rng
+        item = rng.choice(self.ITEM_TYPES)
+        for _ in range(40):
+            x = rng.randint(20, self.WIDTH - 21)
+            if any(abs(p["x"] - x) < self.SUPPLY_SAFE_DISTANCE for p in self._players.values()):
+                continue
+            if any(abs(c["x"] - x) < self.PICKUP_RANGE * 2 for c in self._crates):
+                continue
+            foot = self._ground_below(x, 0)     # 하늘에서 떨어져 처음 닿는 땅
+            if foot >= self.WATER_Y - 2 or foot < self.SUPPLY_MIN_Y:
+                continue
+            crate = {"id": self._next_crate_id, "x": x, "y": foot, "item": item}
+            self._next_crate_id += 1
+            self._crates.append(crate)
+            return dict(crate)
+        return None
+
+    def _settle_crates(self):
+        """폭발로 땅이 파이면 상자도 떨어진다. 물에 빠지면 사라진다."""
+        remaining = []
+        for crate in self._crates:
+            crate["y"] = self._ground_below(crate["x"], crate["y"])
+            if crate["y"] < self.WATER_Y:
+                remaining.append(crate)
+        self._crates = remaining
+
+    def _collect_crates(self, player, foot=None):
+        """탱크가 상자 근처에 있으면 줍는다. 가방이 꽉 차 있으면 상자는 그대로 남는다."""
+        if foot is None:
+            foot = player["foot"]
+        picked = []
+        for crate in list(self._crates):
+            if len(player["items"]) >= self.MAX_ITEMS:
+                break
+            if abs(crate["x"] - player["x"]) > self.PICKUP_RANGE:
+                continue
+            if abs(crate["y"] - foot) > self.TANK_HEIGHT:
+                continue
+            self._crates.remove(crate)
+            player["items"].append(crate["item"])
+            picked.append(crate["item"])
+        return picked
+
+    def use_item(self):
+        player = self._require_active_turn()
+        if not player["items"]:
+            raise ValueError("No item to use.")
+        item = player["items"].pop(0)           # 먼저 먹은 아이템부터
+        if item == "heal":
+            player["hp"] = min(self.STARTING_HP, player["hp"] + self.HEAL_AMOUNT)
+        elif item == "shield":
+            player["shield"] = True
+        elif item == "boost":
+            player["boost"] = True
+        return {
+            "type": "item_used",
+            "actor": self._active_player,
+            "item": item,
+            "hp": player["hp"],
+            "shield": player["shield"],
+            "boost": player["boost"],
+            "items": list(player["items"]),
         }
